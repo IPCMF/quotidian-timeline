@@ -16,7 +16,7 @@ const COLOR_EMOJI = [
 const EMOJI_HEX = Object.fromEntries(COLOR_EMOJI.map(([e, h]) => [e, h]));
 const EMOJI_RE = /(🔴|🟠|🟡|🟢|🔵|🟣|🟤|⚫)️?/gu;
 
-const VERSION = '0.10.0';
+const VERSION = '0.10.1';
 
 const DEFAULT_SETTINGS = {
   folder: '',             // '' = any note named like "26.10.08, ..."
@@ -35,7 +35,8 @@ const DEFAULT_SETTINGS = {
   collapsedDesktop: false,
   collapsedMobile: false,
   hideEventLines: true,
-  autoSort: true,         // keep timed lines in time order whenever the plugin edits them
+  autoSort: true,
+  lockStatsNote: true,    // the note holding the ```quotidian-stats block always opens in reading view         // keep timed lines in time order whenever the plugin edits them
   fullDay: false,         // header toggle: show 7:00–23:00 squeezed into the same height
   fullDayStart: 7,
   fullDayEnd: 23,   // hide no-checkbox time blocks from the note text (timeline only)
@@ -1346,6 +1347,11 @@ class QuotidianTimelinePlugin extends PluginBase {
     } catch (err) { console.error('[Quotidian Timeline]', err); } });
 
     this.registerEvent(this.app.workspace.on('file-open', () => this.refreshAll()));
+    // stats note lock: re-check whenever a tab opens/changes mode
+    const lock = () => { clearTimeout(this._lockT); this._lockT = setTimeout(() => this.enforceStatsLock(), 30); };
+    this.registerEvent(this.app.workspace.on('file-open', lock));
+    this.registerEvent(this.app.workspace.on('layout-change', lock));
+    this.registerEvent(this.app.workspace.on('active-leaf-change', lock));
     // Reading view caches unchanged sections (our box hangs off the heading), so redraw on any change
     this.registerEvent(this.app.vault.on('modify', f => { if (this._readers.has(f.path)) this.refreshReaders(f); }));
     this.registerEvent(this.app.workspace.on('layout-change', () => this.refreshAllReaders()));
@@ -1571,7 +1577,30 @@ class QuotidianTimelinePlugin extends PluginBase {
     return { days, tags };
   }
 
+  /* The stats note is whichever note contains a quotidian-stats block (so renaming it is fine). */
+  async isStatsNote(file) {
+    if (!file || file.extension !== 'md') return false;
+    try { return /```quotidian-stats/.test(await this.app.vault.cachedRead(file)); } catch (e) { return false; }
+  }
+  async findStatsNote() {
+    for (const f of this.app.vault.getMarkdownFiles()) if (!DATE_NAME_RE.test(f.basename) && await this.isStatsNote(f)) return f;
+    return null;
+  }
+  /* Keep the stats note in reading view: switch any tab showing it out of editing mode. */
+  async enforceStatsLock() {
+    if (!this.settings.lockStatsNote) return;
+    for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
+      const v = leaf.view;
+      if (!v || !v.file || !v.getMode || v.getMode() === 'preview') continue;
+      if (!(await this.isStatsNote(v.file))) continue;
+      const st = leaf.getViewState();
+      await leaf.setViewState({ ...st, state: { ...(st.state || {}), mode: 'preview' } });
+    }
+  }
+
   async openStatsNote() {
+    const existing = await this.findStatsNote();
+    if (existing) { await this.app.workspace.getLeaf(false).openFile(existing, { state: { mode: 'preview' } }); return; }
     const files = this.dayFiles();
     const counts = {};
     files.forEach(f => { const d = parentDir(f.path); counts[d] = (counts[d] || 0) + 1; });
@@ -1722,6 +1751,9 @@ class QTLSettingTab extends SettingTabBase {
       .addToggle(t => t.setValue(p.settings.autoSort).onChange(async v => { p.settings.autoSort = v; await save(); }));
     num('Full-day view: start hour', 'Used by the ⇕ button in the timeline header.', 'fullDayStart', 0, 23);
     num('Full-day view: end hour', '', 'fullDayEnd', 1, 24);
+    new S(containerEl).setName('Lock the stats note')
+      .setDesc('The note with the stats block (any name) always opens in reading view, and flips back if switched to editing. Turn off to edit it.')
+      .addToggle(t => t.setValue(p.settings.lockStatsNote).onChange(async v => { p.settings.lockStatsNote = v; await save(); }));
     new S(containerEl).setName('Hide time blocks in notes')
       .setDesc('No-checkbox items like "- (12:00-13:00) Lunch" only show on the timeline, not in the list. (Other devices without the plugin still show the text.)')
       .addToggle(t => t.setValue(p.settings.hideEventLines).onChange(async v => { p.settings.hideEventLines = v; await save(); }));
