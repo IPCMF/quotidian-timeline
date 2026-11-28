@@ -16,7 +16,7 @@ const COLOR_EMOJI = [
 const EMOJI_HEX = Object.fromEntries(COLOR_EMOJI.map(([e, h]) => [e, h]));
 const EMOJI_RE = /(🔴|🟠|🟡|🟢|🔵|🟣|🟤|⚫)️?/gu;
 
-const VERSION = '0.9.3';
+const VERSION = '0.10.0';
 
 const DEFAULT_SETTINGS = {
   folder: '',             // '' = any note named like "26.10.08, ..."
@@ -34,7 +34,11 @@ const DEFAULT_SETTINGS = {
   tagColors: { Ma: '#3e8ef7', Fm: '#8e4ec6', Ph: '#30a46c', Ec: '#e9a70c', HP: '#e5484d', MATS: '#12a594' },
   collapsedDesktop: false,
   collapsedMobile: false,
-  hideEventLines: true,   // hide no-checkbox time blocks from the note text (timeline only)
+  hideEventLines: true,
+  autoSort: true,         // keep timed lines in time order whenever the plugin edits them
+  fullDay: false,         // header toggle: show 7:00–23:00 squeezed into the same height
+  fullDayStart: 7,
+  fullDayEnd: 23,   // hide no-checkbox time blocks from the note text (timeline only)
   swapArrows: false,
   cleanupEnabled: true,   // trash untouched template-only day notes
   cleanupDays: 3,      // false: ◀ earlier day, ▶ later day
@@ -214,11 +218,39 @@ function planInsert(lines, tl, start, end, rest, S, na) {
 }
 function applyOp(lines, op) {
   if (!op) return lines;
+  if (op.type === 'range') { lines.splice(op.from, Math.max(0, op.to - op.from + 1), ...op.lines); return lines; }
   if (op.type === 'replace') lines[op.i] = op.text;
   else if (op.type === 'insert') lines.splice(op.i, 0, op.text);
   else if (op.type === 'remove') lines.splice(op.i, 1);
   return lines;
 }
+/* Smallest single edit turning `a` into `b`: {type:'range', from, to (inclusive, may be from-1 = pure insert), lines} */
+function diffOp(a, b) {
+  let p = 0;
+  while (p < a.length && p < b.length && a[p] === b[p]) p++;
+  let s = 0;
+  while (s < a.length - p && s < b.length - p && a[a.length - 1 - s] === b[b.length - 1 - s]) s++;
+  if (p === a.length && p === b.length) return null;
+  return { type: 'range', from: p, to: a.length - 1 - s, lines: b.slice(p, b.length - s) };
+}
+/* Re-order the timed lines of the section containing line `at` by start time (they keep their slots).
+   `pin` = { lineIndex: knownStart } for a line the plugin just wrote, whose position may still be wrong. */
+function sortSection(lines, at, S, pin) {
+  let h = at;
+  while (h > 0 && !/^#{1,6}\s/.test(lines[h])) h--;
+  let end = lines.findIndex((l, k) => k > at && /^#{1,6}\s/.test(l));
+  if (end < 0) end = lines.length;
+  const tasks = parseTasks(lines.slice(h, end), h, S);
+  if (tasks.length < 2) return lines;
+  // don't shuffle lines that own indented sub-items
+  if (tasks.some(t => { const nx = lines[t.line + 1]; return nx && nx.trim() && indentOf(nx) > indentOf(lines[t.line]); })) return lines;
+  for (const t of tasks) if (pin && pin[t.line] != null) t.start = pin[t.line];
+  const sorted = [...tasks].sort((a, b) => a.start - b.start || a.line - b.line);
+  const out = lines.slice();
+  tasks.forEach((t, k) => { out[t.line] = lines[sorted[k].line]; });
+  return out;
+}
+
 /* Insert a task line into the Today/Tomorrow section of another note's text. */
 function insertIntoDay(data, text, S) {
   const lines = data.split('\n');
@@ -353,10 +385,15 @@ function renderTimeline(tl, settings, opts = {}) {
     if (n0 < ws && ws - n0 <= 240) ws = Math.floor(n0 / 60) * 60;
     if (n0 > we && n0 - we <= 240) we = Math.ceil((n0 + 15) / 60) * 60;
   }
-  ws = Math.max(0, ws);
-  const pxm = S.pxPerHour / 60;
-  const y = m => (m - ws) * pxm;
   const maxH = opts.isMobile ? S.mobileMaxHeight : S.maxHeight;
+  if (S.fullDay) {
+    ws = Math.min(S.fullDayStart * 60, Math.floor(minS / 60) * 60);
+    we = Math.max(S.fullDayEnd * 60, Math.ceil(maxE / 60) * 60);
+  }
+  ws = Math.max(0, ws);
+  // full day: squeeze the hours so the whole day fits the normal height
+  const pxm = S.fullDay ? Math.max(0.2, (maxH - 16) / (we - ws)) : S.pxPerHour / 60;
+  const y = m => (m - ws) * pxm;
 
   const root = el('div', 'qtl');
   if (opts.collapsed) root.classList.add('qtl-collapsed');
@@ -367,6 +404,14 @@ function renderTimeline(tl, settings, opts = {}) {
   const head = el('div', 'qtl-head');
   let openCreateFromPlus = null;
   if (opts.api) head.append(plusButton(btn => openCreateFromPlus && openCreateFromPlus(btn)));
+  if (opts.onToggleFull) {
+    const fb = iconButton(S.fullDay ? 'M5 1.5 2.5 4h5zM5 8.5 2.5 6h5z' : 'M5 .8 2.5 3.3h5zM5 9.2 2.5 6.7h5z',
+      S.fullDay ? 'Back to the fitted view' : 'Show the whole day (7:00–23:00)', () => opts.onToggleFull());
+    fb.classList.add('qtl-full-btn');
+    if (S.fullDay) fb.classList.add('is-on');
+    head.append(fb);
+  }
+  if (S.fullDay) root.classList.add('qtl-fullday');
   head.append(
     el('span', 'qtl-head-range', `${fmtClock(minS)} → ${fmtClock(maxE)}`),
     el('span', 'qtl-head-stat', `${fmtDur(busy)} planned`),
@@ -422,6 +467,7 @@ function renderTimeline(tl, settings, opts = {}) {
     if (t.priority) b.classList.add('qtl-prio-' + t.priority);
     if (t.open) b.classList.add('qtl-open');
     if (h < 34) b.classList.add('qtl-compact');
+    if (h < 16) b.classList.add('qtl-tiny');
     b.append(el('span', 'qtl-title', t.title), el('span', 'qtl-meta', metaText(t, t.start, t.end, t.open)));
     if (opts.api) b.append(el('div', 'qtl-handle'));
     lane.append(b);
@@ -465,7 +511,7 @@ function renderTimeline(tl, settings, opts = {}) {
   const cleanupFn = () => { if (timer) clearTimeout(timer); closePopup(); };
   root._qtlCleanup = cleanupFn;
 
-  if (opts.today && !opts.collapsed) {
+  if (opts.today && !opts.collapsed && !S.fullDay) {
     requestAnimationFrame(() => {
       const n = nowMinutes();
       if (n > ws && n < we && scroll.scrollHeight > scroll.clientHeight) scroll.scrollTop = Math.max(0, y(n) - scroll.clientHeight / 3);
@@ -483,6 +529,15 @@ function defaultStart(tasks, opts, S) {
     a = tasks.length ? Math.max(a, nowUp) : nowUp;
   }
   return Math.min(23 * 60, a);
+}
+function iconButton(path, title, onClick) {
+  const b = el('button', 'qtl-plus qtl-icon-btn');
+  b.type = 'button'; b.title = title; b.setAttribute('aria-label', title);
+  b.innerHTML = `<svg viewBox="0 0 10 10" aria-hidden="true"><path d="${path}" fill="currentColor" stroke="none"/></svg>`;
+  b.addEventListener('mousedown', e => { e.preventDefault(); e.stopPropagation(); });
+  b.addEventListener('pointerdown', e => e.stopPropagation());
+  b.addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); onClick(b); });
+  return b;
 }
 function plusButton(onClick) {
   const b = el('button', 'qtl-plus');
@@ -787,31 +842,45 @@ function openPopup(t, anchor, tl, S, opts, init) {
   document.body.append(pop);
   // position
   const r = anchor.getBoundingClientRect();
-  const pw = pop.offsetWidth, ph = pop.offsetHeight, vw = window.innerWidth, vh = window.innerHeight;
-  let unplace = () => {};
-  if (vw < 520) {
-    // phone: full-width sheet next to what you tapped, nudged up only as far as needed to stay above the keyboard
-    pop.classList.add('qtl-pop-sheet');
-    const vv = window.visualViewport;
-    const place = () => {
-      const top0 = vv ? vv.offsetTop : 0, h = vv ? vv.height : window.innerHeight;
-      const ar = anchor.getBoundingClientRect();
-      const ph2 = Math.min(pop.offsetHeight, h - 16);
-      let top = ar.bottom + 8;                                   // just under the tapped thing
-      if (top + ph2 > top0 + h - 8) top = ar.top - ph2 - 8;       // else just above it
-      top = Math.max(top0 + 8, Math.min(top, top0 + h - ph2 - 8)); // always fully visible
-      pop.style.top = top + 'px';
-      pop.style.maxHeight = (h - 16) + 'px';
-    };
-    place();
-    if (vv) { vv.addEventListener('resize', place); vv.addEventListener('scroll', place); unplace = () => { vv.removeEventListener('resize', place); vv.removeEventListener('scroll', place); }; }
-  } else {
+  const pw = pop.offsetWidth, vw = window.innerWidth;
+  const sheet = vw < 520;
+  if (sheet) pop.classList.add('qtl-pop-sheet');
+  else {
     let left = r.right + 8;
     if (left + pw > vw - 8) left = Math.max(8, r.left - pw - 8);
     if (left < 8) left = Math.max(8, Math.min(vw - pw - 8, r.left));
-    let top = Math.max(8, Math.min(vh - ph - 8, r.top));
-    pop.style.left = left + 'px'; pop.style.top = top + 'px';
+    pop.style.left = left + 'px';
   }
+  // Visible area = above the on-screen keyboard. visualViewport shrinks for it on most devices; if it doesn't
+  // (some iPad set-ups), assume the keyboard covers the bottom part of the screen while a field is focused.
+  const vv = window.visualViewport;
+  const typing = () => pop.contains(document.activeElement) && /^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName);
+  const visible = () => {
+    const top0 = vv ? vv.offsetTop : 0;
+    let h = vv ? vv.height : window.innerHeight;
+    if (opts.isMobile && typing() && h > window.innerHeight * 0.85) h = Math.round(window.innerHeight * (window.innerWidth > window.innerHeight ? 0.55 : 0.64));
+    return { top0, h };
+  };
+  const place = () => {
+    const { top0, h } = visible();
+    const ar = anchor.getBoundingClientRect();
+    const ph2 = Math.min(pop.offsetHeight, h - 16);
+    let top = sheet ? ar.bottom + 8 : ar.top;                         // by what you tapped
+    if (top + ph2 > top0 + h - 8) top = sheet ? ar.top - ph2 - 8 : top0 + h - ph2 - 8;
+    top = Math.max(top0 + 8, Math.min(top, top0 + h - ph2 - 8));     // always fully visible, above the keyboard
+    pop.style.top = top + 'px';
+    pop.style.maxHeight = (h - 16) + 'px';
+  };
+  place();
+  const replace = () => requestAnimationFrame(place);
+  if (vv) { vv.addEventListener('resize', replace); vv.addEventListener('scroll', replace); }
+  window.addEventListener('resize', replace);
+  pop.addEventListener('focusin', () => setTimeout(place, 50));
+  pop.addEventListener('focusout', () => setTimeout(place, 50));
+  const unplace = () => {
+    if (vv) { vv.removeEventListener('resize', replace); vv.removeEventListener('scroll', replace); }
+    window.removeEventListener('resize', replace);
+  };
 
   const outside = ev => { if (!pop.contains(ev.target)) close(); };
   setTimeout(() => document.addEventListener('pointerdown', outside, true), 0);
@@ -827,7 +896,149 @@ function openPopup(t, anchor, tl, S, opts, init) {
   return close;
 }
 
+/* ---------- stats note: year heatmap + tag ranking ---------- */
+
+function renderStats(data, year, settings, opts = {}) {
+  const S = Object.assign({}, DEFAULT_SETTINGS, settings);
+  const root = el('div', 'qtl-stats');
+  const { days, tags } = data;
+
+  // ----- header
+  const head = el('div', 'qtl-stats-head');
+  const prev = el('button', 'qtl-stats-nav', '◀'), next = el('button', 'qtl-stats-nav', '▶');
+  prev.type = next.type = 'button';
+  prev.addEventListener('click', e => { e.preventDefault(); opts.onYear && opts.onYear(year - 1); });
+  next.addEventListener('click', e => { e.preventDefault(); opts.onYear && opts.onYear(year + 1); });
+  head.append(prev, el('span', 'qtl-stats-year', String(year)), next);
+  root.append(head);
+
+  // ----- year grid (weeks as columns, Mon..Sun rows)
+  const jan1 = new Date(year, 0, 1), dec31 = new Date(year, 11, 31);
+  const start = new Date(jan1); start.setDate(start.getDate() - ((start.getDay() + 6) % 7));   // back to Monday
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  let max = 0, total = 0, active = 0, best = null;
+  for (const [iso, r] of days) {
+    if (!iso.startsWith(year + '-')) continue;
+    total += r.done; if (r.done) active++;
+    if (r.done > max) { max = r.done; best = iso; }
+  }
+  // current streak (consecutive days up to today/yesterday with ≥1 done)
+  let streak = 0;
+  { const d = new Date(today); const has = x => { const r = days.get(isoDate(x)); return r && r.done > 0; };
+    if (!has(d)) d.setDate(d.getDate() - 1);
+    while (has(d)) { streak++; d.setDate(d.getDate() - 1); } }
+  const level = n => !n ? 0 : max <= 1 ? 4 : Math.min(4, Math.ceil((n / max) * 4));
+
+  const summary = el('div', 'qtl-stats-summary');
+  const stat = (v, l) => { const x = el('div', 'qtl-stat'); x.append(el('div', 'qtl-stat-v', String(v)), el('div', 'qtl-stat-l', l)); return x; };
+  const fmtShort = iso => { const [Y, M, D] = iso.split('-').map(Number); return new Date(Y, M - 1, D).toLocaleDateString(undefined, { day: 'numeric', month: 'short' }); };
+  summary.append(stat(total, 'to-dos done'), stat(active, 'active days'), stat(streak, 'day streak'),
+    stat(best ? `${max}` : '–', best ? `best day (${fmtShort(best)})` : 'best day'));
+  root.append(summary);
+
+  const wrap = el('div', 'qtl-heat-wrap');
+  const months = el('div', 'qtl-heat-months');
+  const grid = el('div', 'qtl-heat');
+  const wd = el('div', 'qtl-heat-wd');
+  ['Mon', '', 'Wed', '', 'Fri', '', ''].forEach(t => wd.append(el('span', null, t)));
+  let col = 0, lastMonth = -1;
+  for (const d = new Date(start); d <= dec31 || ((d.getDay() + 6) % 7) !== 0; d.setDate(d.getDate() + 1)) {
+    const dow = (d.getDay() + 6) % 7;
+    if (dow === 0) {
+      col++;
+      const inYear = d.getFullYear() === year ? d : (new Date(d.getTime() + 6 * 864e5).getFullYear() === year ? new Date(year, 0, 1) : null);
+      if (inYear && inYear.getMonth() !== lastMonth) {
+        lastMonth = inYear.getMonth();
+        const m = el('span', 'qtl-heat-month', inYear.toLocaleDateString(undefined, { month: 'short' }));
+        m.style.gridColumn = String(col);
+        months.append(m);
+      }
+    }
+    const c = el('div', 'qtl-cell');
+    c.style.gridColumn = String(col); c.style.gridRow = String(dow + 1);
+    if (d.getFullYear() !== year) { c.classList.add('qtl-cell-out'); grid.append(c); continue; }
+    const iso = isoDate(d), r = days.get(iso);
+    const n = r ? r.done : 0;
+    c.classList.add('qtl-l' + level(n));
+    if (d > today) c.classList.add('qtl-cell-future');
+    if (+d === +today) c.classList.add('qtl-cell-today');
+    c.title = `${d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' })}: ${n} done${r && r.total ? ` of ${r.total}` : ''}`;
+    if (r && r.file && opts.onOpenDay) { c.classList.add('qtl-cell-link'); c.addEventListener('click', () => opts.onOpenDay(r.file)); }
+    grid.append(c);
+  }
+  const right = el('div', 'qtl-heat-right');
+  right.append(months, grid);
+  wrap.append(wd, right);
+  root.append(wrap);
+  const GAP = 3;
+  const size = () => {
+    const w = right.clientWidth || 600;
+    const cell = Math.max(10, Math.min(16, Math.floor((w - (col - 1) * GAP) / col)));
+    root.style.setProperty('--cell', cell + 'px');
+    grid.style.gridTemplateColumns = months.style.gridTemplateColumns = `repeat(${col}, ${cell}px)`;
+    // too narrow (phone): scroll so today / the latest activity is in view
+    if (right.scrollWidth > right.clientWidth + 2 && !right._scrolled) {
+      right._scrolled = true;
+      const tc = grid.querySelector('.qtl-cell-today') || [...grid.querySelectorAll('[class*="qtl-l"]:not(.qtl-l0)')].pop();
+      if (tc) right.scrollLeft = Math.max(0, tc.offsetLeft - right.clientWidth * 0.75);
+    }
+  };
+  requestAnimationFrame(size);
+  if (typeof ResizeObserver !== 'undefined') new ResizeObserver(() => size()).observe(right);
+  const legend = el('div', 'qtl-heat-legend');
+  legend.append(el('span', null, 'Less'));
+  for (let i = 0; i <= 4; i++) legend.append(el('span', 'qtl-cell qtl-l' + i));
+  legend.append(el('span', null, 'More'));
+  root.append(legend);
+
+  // ----- tag ranking (this year)
+  const rows = [...tags.values()].map(t => ({ ...t, n: t.years[year] || 0 })).filter(t => t.n > 0)
+    .sort((a, b) => b.n - a.n || b.minutes - a.minutes);
+  const rank = el('div', 'qtl-rank');
+  rank.append(el('div', 'qtl-rank-title', `Tags — to-dos done in ${year}`));
+  if (!rows.length) rank.append(el('div', 'qtl-rank-empty', 'No tagged to-dos done yet.'));
+  const top = rows.length ? rows[0].n : 1;
+  const medals = ['🥇', '🥈', '🥉'];
+  let showAll = false;
+  const list = el('div', 'qtl-rank-list');
+  const drawList = () => {
+    list.textContent = '';
+    rows.slice(0, showAll ? rows.length : 10).forEach((t, i) => {
+      const row = el('div', 'qtl-rank-row');
+      const key = Object.keys(S.tagColors || {}).find(k => k.toLowerCase() === t.name.toLowerCase());
+      const c = key ? S.tagColors[key] : (PRIORITY[t.name.toLowerCase()] ? { hp: '#ff5a36', mp: '#ff9500', lp: '#ffbf2e' }[t.name.toLowerCase()] : null);
+      if (c) row.style.setProperty('--qtl-c', c);
+      const bar = el('div', 'qtl-rank-bar'); bar.style.width = Math.max(4, (t.n / top) * 100) + '%';
+      const barWrap = el('div', 'qtl-rank-barwrap'); barWrap.append(bar);
+      row.append(el('span', 'qtl-rank-pos', medals[i] || `${i + 1}`), el('span', 'qtl-rank-tag', '#' + t.name), barWrap,
+        el('span', 'qtl-rank-n', `${t.n}${t.minutes ? ` · ${fmtDur(t.minutes)}` : ''}`));
+      list.append(row);
+    });
+    if (rows.length > 10) {
+      const more = el('button', 'qtl-rank-more', showAll ? 'Show top 10' : `Show all ${rows.length}`);
+      more.type = 'button';
+      more.addEventListener('click', e => { e.preventDefault(); showAll = !showAll; drawList(); });
+      list.append(more);
+    }
+  };
+  drawList();
+  rank.append(list);
+  root.append(rank);
+  return root;
+}
+
 /* ---------- Obsidian glue ---------- */
+
+function cmApplyRange(view, op) {
+  const doc = view.state.doc, n = doc.lines, ins = op.lines;
+  let from, to, text;
+  if (op.from >= n) { from = to = doc.length; text = ins.length ? '\n' + ins.join('\n') : ''; }
+  else if (op.to < op.from) { from = to = doc.line(op.from + 1).from; text = ins.length ? ins.join('\n') + '\n' : ''; }
+  else if (op.to + 1 < n) { from = doc.line(op.from + 1).from; to = doc.line(op.to + 2).from; text = ins.length ? ins.join('\n') + '\n' : ''; }
+  else if (ins.length) { from = doc.line(op.from + 1).from; to = doc.length; text = ins.join('\n'); }
+  else { from = op.from > 0 ? doc.line(op.from).to : 0; to = doc.length; text = ''; }
+  if (text || from !== to) view.dispatch({ changes: { from, to, insert: text } });
+}
 
 const DATE_NAME_RE = /^\d{2}\.\d{2}\.\d{2}\b/;
 /* Folder setting empty: any note whose name starts with YY.MM.DD.
@@ -868,10 +1079,18 @@ function makeApi(plugin, acc, tl, path) {
   const S = plugin.settings;
   const style = t => styleFor(t, tl.tasks, S);
   const run = planner => acc.run(planner);
+  // wrap a planner so the section is re-sorted by time afterwards (fixes am/pm mix-ups from out-of-order lines)
+  const sortAfter = (planner, start) => lines => {
+    const op = planner(lines);
+    if (!op || !S.autoSort || (op.type !== 'replace' && op.type !== 'insert')) return op;
+    const nl = applyOp(lines.slice(), op);
+    return diffOp(lines, sortSection(nl, op.i, S, start == null ? null : { [op.i]: start })) || op;
+  };
   return {
     canFocus: !!acc.focusLine,
     update(t, ch) {
-      return run(lines => { const i = locate(lines, t); return i < 0 ? null : { type: 'replace', i, text: buildLine(t, ch, style(t)) }; });
+      return run(sortAfter(lines => { const i = locate(lines, t); return i < 0 ? null : { type: 'replace', i, text: buildLine(t, ch, style(t)) }; },
+        ch.start ?? t.start));
     },
     remove(t) {
       return run(lines => { const i = locate(lines, t); return i < 0 ? null : { type: 'remove', i }; });
@@ -896,7 +1115,7 @@ function makeApi(plugin, acc, tl, path) {
         } catch (err) { console.error(err); new obsidian.Notice('Quotidian Timeline: could not add task — ' + err.message); }
         return;
       }
-      return run(lines => (tl2.empty ? planFirstTask : planInsert)(lines, tl2, ch.start, ch.end, rest, S, ch.na));
+      return run(sortAfter(lines => (tl2.empty ? planFirstTask : planInsert)(lines, tl2, ch.start, ch.end, rest, S, ch.na), ch.start));
     },
     contextMenu(t, ev, openEdit) {
       if (!obsidian || !obsidian.Menu) return;
@@ -947,6 +1166,7 @@ class QuotidianTimelinePlugin extends PluginBase {
       plugin.saveSettings();
     };
     const collapsed = () => plugin.settings[isMobile ? 'collapsedMobile' : 'collapsedDesktop'];
+    const toggleFull = () => { plugin.settings.fullDay = !plugin.settings.fullDay; plugin.saveSettings(); };
 
     class TimelineWidget extends WidgetType {
       constructor(tl, path) {
@@ -961,18 +1181,8 @@ class QuotidianTimelinePlugin extends PluginBase {
             const lines = view.state.doc.toString().split('\n');
             const op = planner(lines);
             if (!op) return Promise.resolve(null);
-            const doc = view.state.doc;
-            if (op.type === 'replace') {
-              const l = doc.line(op.i + 1);
-              view.dispatch({ changes: { from: l.from, to: l.to, insert: op.text } });
-            } else if (op.type === 'insert') {
-              if (op.i < doc.lines) view.dispatch({ changes: { from: doc.line(op.i + 1).from, insert: op.text + '\n' } });
-              else view.dispatch({ changes: { from: doc.length, insert: '\n' + op.text } });
-            } else if (op.type === 'remove') {
-              const l = doc.line(op.i + 1);
-              if (op.i + 1 < doc.lines) view.dispatch({ changes: { from: l.from, to: doc.line(op.i + 2).from } });
-              else view.dispatch({ changes: { from: op.i > 0 ? doc.line(op.i).to : l.from, to: l.to } });
-            }
+            const r = diffOp(lines, applyOp(lines.slice(), op));
+            if (r) cmApplyRange(view, r);
             return Promise.resolve(op);
           },
           focusLine(i) {
@@ -987,7 +1197,7 @@ class QuotidianTimelinePlugin extends PluginBase {
         try {
           wrap.append((this.tl.empty ? renderEmpty : renderTimeline)(this.tl, plugin.settings, {
             today: sameDay(date, new Date()), date, isMobile,
-            collapsed: collapsed(), onToggleCollapse: toggle,
+            collapsed: collapsed(), onToggleCollapse: toggle, onToggleFull: toggleFull,
             onNav: (step, create) => plugin.navDay(this.path, step, create),
             api: makeApi(plugin, acc, this.tl, this.path),
           }));
@@ -1120,7 +1330,7 @@ class QuotidianTimelinePlugin extends PluginBase {
           const date = noteDate(ctx.sourcePath, blk.tomorrow);
           entry.r = (blk.empty ? renderEmpty : renderTimeline)(blk, plugin.settings, {
             today: sameDay(date, new Date()), date, isMobile,
-            collapsed: collapsed(), onToggleCollapse: toggle,
+            collapsed: collapsed(), onToggleCollapse: toggle, onToggleFull: toggleFull,
             onNav: (step, create) => plugin.navDay(ctx.sourcePath, step, create),
             api: file ? makeApi(plugin, acc, blk, ctx.sourcePath) : null,
           });
@@ -1170,6 +1380,48 @@ class QuotidianTimelinePlugin extends PluginBase {
         return ok;
       },
     });
+    this.addCommand({
+      id: 'sort-timed-tasks', name: 'Sort timed tasks in this note by time',
+      editorCheckCallback: (checking, editor, view) => {
+        const file = view && view.file;
+        const ok = !!file && isTarget(file.path, this.settings.folder);
+        if (ok && !checking) {
+          const lines = editor.getValue().split('\n');
+          let out = lines;
+          for (const tl of findTimelines(lines, this.settings)) out = sortSection(out, tl.tasks[0].line, this.settings);
+          const r = diffOp(lines, out);
+          if (r) cmApplyRange(editor.cm, r);
+          new obsidian.Notice(r ? 'Sorted by time' : 'Already in time order');
+        }
+        return ok;
+      },
+    });
+    this.addCommand({ id: 'toggle-full-day', name: 'Toggle full-day timeline view', callback: () => toggleFull() });
+    this.addCommand({ id: 'open-stats-note', name: 'Open stats & heatmap note', callback: () => this.openStatsNote() });
+    this.registerMarkdownCodeBlockProcessor('quotidian-stats', (src, elem, ctx) => {
+      const holder = elem.createDiv({ cls: 'qtl-stats-holder' });
+      let year = new Date().getFullYear();
+      const opts = /year\s*:\s*(\d{4})/i.exec(src);
+      if (opts) year = +opts[1];
+      const child = new obsidian.MarkdownRenderChild(holder);
+      let timer = null;
+      const draw = async () => {
+        try {
+          const data = await this.collectStats();
+          holder.empty();
+          holder.append(renderStats(data, year, this.settings, {
+            onYear: y => { year = y; draw(); },
+            onOpenDay: f => this.openFileHere(f, ctx.sourcePath),
+          }));
+        } catch (err) { console.error('[Quotidian Timeline] stats', err); holder.setText('Stats error: ' + err.message); }
+      };
+      child.registerEvent(this.app.vault.on('modify', f => {
+        if (isTarget(f.path, this.settings.folder) && DATE_NAME_RE.test(f.basename)) { clearTimeout(timer); timer = setTimeout(draw, 800); }
+      }));
+      child.onunload = () => clearTimeout(timer);
+      ctx.addChild(child);
+      draw();
+    });
     this.addCommand({ id: 'cleanup-empty-day-notes', name: 'Clean up empty day notes now', callback: () => this.runCleanup(true) });
     console.log(`[Quotidian Timeline] v${VERSION} loaded`);
   }
@@ -1212,7 +1464,12 @@ class QuotidianTimelinePlugin extends PluginBase {
         if (!hit) { new obsidian.Notice(step > 0 ? 'No later day note. Shift-click to create one.' : 'No earlier day note. Shift-click to create one.'); return; }
         file = hit.f;
       }
-      await this.app.workspace.getLeaf(false).openFile(file);
+      // open in the tab showing this note (getLeaf() is redirected to a new tab by tab plugins)
+      let leaf = null;
+      this.app.workspace.iterateAllLeaves(l => { if (!leaf && l.view && l.view.file && l.view.file.path === path) leaf = l; });
+      if (!leaf) { const v = this.app.workspace.getActiveViewOfType(obsidian.MarkdownView); leaf = v && v.leaf; }
+      if (leaf) await leaf.openFile(file, { active: true });
+      else await this.app.workspace.getLeaf(false).openFile(file);
     } catch (err) {
       console.error('[Quotidian Timeline]', err);
       new obsidian.Notice('Quotidian Timeline: ' + err.message);
@@ -1261,6 +1518,68 @@ class QuotidianTimelinePlugin extends PluginBase {
     } catch (err) {
       console.error('[Quotidian Timeline] cleanup', err);
     } finally { this._cleaning = false; }
+  }
+
+  async openFileHere(file, fromPath) {
+    let leaf = null;
+    this.app.workspace.iterateAllLeaves(l => { if (!leaf && l.view && l.view.file && l.view.file.path === fromPath) leaf = l; });
+    if (leaf) await leaf.openFile(file, { active: true });
+    else await this.app.workspace.getLeaf(false).openFile(file);
+  }
+
+  dayFiles() {
+    return this.app.vault.getMarkdownFiles()
+      .filter(f => DATE_NAME_RE.test(f.basename) && !/template/i.test(f.basename) && isTarget(f.path, this.settings.folder));
+  }
+
+  /* Per-day counts of done/total to-dos, plus per-tag done counts and hours (from done timed tasks). */
+  async collectStats() {
+    const days = new Map();   // iso -> { done, total, file }
+    const tags = new Map();   // lower -> { name, done, minutes }
+    for (const f of this.dayFiles()) {
+      const lines = (await this.app.vault.cachedRead(f)).split('\n');
+      let tomorrow = false;
+      const timed = new Map();
+      for (const tl of findTimelines(lines, this.settings)) for (const t of tl.tasks) timed.set(t.line, t);
+      lines.forEach((l, i) => {
+        if (/^#{1,6}\s/.test(l)) { tomorrow = /tomorrow/i.test(l); return; }
+        const m = /^\s*[-*+]\s+\[(.)\]\s+(.*)$/.exec(l);
+        if (!m) return;
+        if (/\(\s*time\s*-\s*time\s*\)/i.test(m[2]) || /^to-?do\s*\d*\s*$/i.test(m[2].trim())) return;   // template placeholders
+        const d = noteDate(f.path, tomorrow);
+        if (!d) return;
+        const iso = isoDate(d);
+        const rec = days.get(iso) || { done: 0, total: 0, file: f };
+        if (!tomorrow) rec.file = f;
+        rec.total++;
+        const done = m[1].trim() !== '';
+        if (done) {
+          rec.done++;
+          const t = timed.get(i);
+          for (const mm of m[2].matchAll(/(^|\s)#([A-Za-z][\w\/-]*)/g)) {
+            const name = mm[2], k = name.toLowerCase();
+            const tr = tags.get(k) || { name, done: 0, minutes: 0, years: {} };
+            tr.done++;
+            tr.years[d.getFullYear()] = (tr.years[d.getFullYear()] || 0) + 1;
+            if (t && !t.open) tr.minutes += t.end - t.start;
+            tags.set(k, tr);
+          }
+        }
+        days.set(iso, rec);
+      });
+    }
+    return { days, tags };
+  }
+
+  async openStatsNote() {
+    const files = this.dayFiles();
+    const counts = {};
+    files.forEach(f => { const d = parentDir(f.path); counts[d] = (counts[d] || 0) + 1; });
+    const dir = Object.keys(counts).sort((a, b) => counts[b] - counts[a])[0] || '';
+    const path = `${dir ? dir + '/' : ''}00 Stats.md`;
+    let file = this.app.vault.getAbstractFileByPath(path);
+    if (!file) file = await this.app.vault.create(path, '```quotidian-stats\n```\n');
+    await this.app.workspace.getLeaf(false).openFile(file);
   }
 
   async createDayNote(m, folder, keepPlaceholders) {
@@ -1398,6 +1717,11 @@ class QTLSettingTab extends SettingTabBase {
     num('Pixels per hour', 'Vertical scale.', 'pxPerHour', 20, 200);
     num('Max height on desktop (px)', 'Taller timelines scroll inside this.', 'maxHeight', 120, 2000);
     num('Max height on phone/iPad (px)', '', 'mobileMaxHeight', 80, 2000);
+    new S(containerEl).setName('Keep timed tasks in time order')
+      .setDesc('When the timeline adds, moves or edits a task, re-sort the timed lines so a morning task never ends up below an afternoon one (which made 10:45 read as 22:45).')
+      .addToggle(t => t.setValue(p.settings.autoSort).onChange(async v => { p.settings.autoSort = v; await save(); }));
+    num('Full-day view: start hour', 'Used by the ⇕ button in the timeline header.', 'fullDayStart', 0, 23);
+    num('Full-day view: end hour', '', 'fullDayEnd', 1, 24);
     new S(containerEl).setName('Hide time blocks in notes')
       .setDesc('No-checkbox items like "- (12:00-13:00) Lunch" only show on the timeline, not in the list. (Other devices without the plugin still show the text.)')
       .addToggle(t => t.setValue(p.settings.hideEventLines).onChange(async v => { p.settings.hideEventLines = v; await save(); }));
@@ -1451,4 +1775,4 @@ class QTLSettingTab extends SettingTabBase {
 }
 
 module.exports = QuotidianTimelinePlugin;
-module.exports.__test = { priorityOf, taskBlockAt, insertUntimedIntoDay, dedent, headingAbove, emptyChecker, defaultStart, findBlocks, planFirstTask, renderEmpty, relDay, templateMatcher, isTarget, VERSION, parseTasks, findTimelines, renderTimeline, buildLine, planInsert, applyOp, insertIntoDay, locate, styleFor, DEFAULT_SETTINGS };
+module.exports.__test = { diffOp, sortSection, renderStats, priorityOf, taskBlockAt, insertUntimedIntoDay, dedent, headingAbove, emptyChecker, defaultStart, findBlocks, planFirstTask, renderEmpty, relDay, templateMatcher, isTarget, VERSION, parseTasks, findTimelines, renderTimeline, buildLine, planInsert, applyOp, insertIntoDay, locate, styleFor, DEFAULT_SETTINGS };
