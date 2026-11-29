@@ -16,7 +16,7 @@ const COLOR_EMOJI = [
 const EMOJI_HEX = Object.fromEntries(COLOR_EMOJI.map(([e, h]) => [e, h]));
 const EMOJI_RE = /(🔴|🟠|🟡|🟢|🔵|🟣|🟤|⚫)️?/gu;
 
-const VERSION = '0.10.1';
+const VERSION = '0.11.0';
 
 const DEFAULT_SETTINGS = {
   folder: '',             // '' = any note named like "26.10.08, ..."
@@ -36,7 +36,9 @@ const DEFAULT_SETTINGS = {
   collapsedMobile: false,
   hideEventLines: true,
   autoSort: true,
-  lockStatsNote: true,    // the note holding the ```quotidian-stats block always opens in reading view         // keep timed lines in time order whenever the plugin edits them
+  lockStatsNote: true,
+  popupMode: 'end',       // add/edit menu: 'end' = start + end time, 'dur' = start + duration
+  mobileNextInline: true, // phone: show the 'next task in …' text right after the free-time figure    // the note holding the ```quotidian-stats block always opens in reading view         // keep timed lines in time order whenever the plugin edits them
   fullDay: false,         // header toggle: show 7:00–23:00 squeezed into the same height
   fullDayStart: 7,
   fullDayEnd: 23,   // hide no-checkbox time blocks from the note text (timeline only)
@@ -300,20 +302,68 @@ function dedent(block) {
   const ind = block[0].match(/^\s*/)[0];
   return block.map(l => (l.startsWith(ind) ? l.slice(ind.length) : l));
 }
-/* Put untimed to-dos into the Today section: replace a "To-do N" placeholder, else after the last list item. */
+const RULE_RE = /^\s*(-{3,}|\*{3,}|_{3,})\s*$/;
+const sectionEnd = (lines, h) => { const e = lines.findIndex((l, k) => k > h && /^#{1,6}\s/.test(l)); return e < 0 ? lines.length : e; };
+const headingIndexAbove = (lines, i) => { for (let k = i; k >= 0; k--) if (/^#{1,6}\s/.test(lines[k])) return k; return -1; };
+
+/* Plain to-dos go in the to-do area: replace a "To-do N" placeholder, else after the last item below the --- rule
+   (or right under the rule), else after the last list item. Mutates and returns lines. */
+function insertUntimedInSection(lines, h, block) {
+  const end = sectionEnd(lines, h);
+  const ph = lines.findIndex((l, k) => k > h && k < end && /^\s*[-*+]\s+\[ \]\s+to-?do\s*\d*\s*$/i.test(l));
+  if (ph >= 0) { lines.splice(ph, 1, ...block); return lines; }
+  const rule = lines.findIndex((l, k) => k > h && k < end && RULE_RE.test(l));
+  let i = end - 1;
+  const floor = rule >= 0 ? rule : h;
+  while (i > floor && !/^\s*[-*+]\s/.test(lines[i])) i--;
+  lines.splice(i + 1, 0, ...block);
+  return lines;
+}
+/* Timed tasks go in time order among the timed lines; into a "(Time-time)" placeholder if there are none. */
+function insertTimedInSection(lines, h, block, start, S) {
+  const end = sectionEnd(lines, h);
+  const tasks = parseTasks(lines.slice(h + 1, end), h + 1, S);
+  const after = tasks.find(x => x.start > start);
+  if (after) { lines.splice(after.line, 0, ...block); return lines; }
+  if (tasks.length) { const last = tasks[tasks.length - 1]; lines.splice(taskBlockAt(lines, last.line)[1], 0, ...block); return lines; }
+  const ph = lines.findIndex((l, k) => k > h && k < end && PLACEHOLDER_RE.test(l));
+  if (ph >= 0) { lines.splice(ph, 1, ...block); return lines; }
+  lines.splice(h + 1, 0, ...block);
+  return lines;
+}
+const TIMED_BOX_RE = /^(\s*[-*+]\s+\[.\]\s+)\(\s*[^)]*\)\s*/;
+const PLAIN_BOX_RE = /^(\s*[-*+]\s+)\[(.)\]\s+(.*)$/;
+/* Toggle a checkbox line between timed and plain (moving it to the right area). Returns new lines or null. */
+function toggleTimedLines(lines, i, S, defaultSlot) {
+  const line = lines[i] || '';
+  const m = TASK_RE.exec(line);
+  const timed = m && m[2] !== undefined && parseClock(m[3]);
+  if (!timed && !PLAIN_BOX_RE.test(line)) return null;
+  if (!timed && PLACEHOLDER_RE.test(line)) return null;
+  const [a, b] = taskBlockAt(lines, i);
+  const block = lines.slice(a, b);
+  const out = lines.slice(0, a).concat(lines.slice(b));
+  const h = headingIndexAbove(out, Math.min(a, out.length - 1));
+  if (timed) {
+    block[0] = block[0].replace(TIMED_BOX_RE, '$1');
+    if (h < 0) { out.splice(a, 0, ...block); return out; }
+    return insertUntimedInSection(out, h, dedent(block));
+  }
+  const pm = PLAIN_BOX_RE.exec(block[0]);
+  const [s0, e0] = defaultSlot;
+  const style = S.writeFormat === '12h' ? '12' : '24';
+  block[0] = `${pm[1]}[${pm[2]}] (${fmtWrite(s0, style)}-${fmtWrite(e0, style)}) ${pm[3]}`;
+  if (h < 0) { out.splice(a, 0, ...block); return out; }
+  return insertTimedInSection(out, h, dedent(block), s0, S);
+}
+
+/* Put untimed to-dos into the Today section of another note. */
 function insertUntimedIntoDay(data, block) {
   const lines = data.split('\n');
   let h = lines.findIndex(l => /^#{1,6}\s.*(today|tomorrow)/i.test(l));
   if (h < 0) h = lines.findIndex(l => /^#{1,6}\s/.test(l));
   if (h < 0) { lines.unshift(...block); return lines.join('\n'); }
-  let end = lines.findIndex((l, i) => i > h && /^#{1,6}\s/.test(l));
-  if (end < 0) end = lines.length;
-  const ph = lines.findIndex((l, k) => k > h && k < end && /^\s*[-*+]\s+\[ \]\s+to-?do\s*\d*\s*$/i.test(l));
-  if (ph >= 0) { lines.splice(ph, 1, ...block); return lines.join('\n'); }
-  let i = end - 1;
-  while (i > h && !/^\s*[-*+]\s/.test(lines[i])) i--;
-  lines.splice(i + 1, 0, ...block);
-  return lines.join('\n');
+  return insertUntimedInSection(lines, h, block).join('\n');
 }
 
 /* ---------- rendering ---------- */
@@ -415,11 +465,16 @@ function renderTimeline(tl, settings, opts = {}) {
   if (S.fullDay) root.classList.add('qtl-fullday');
   head.append(
     el('span', 'qtl-head-range', `${fmtClock(minS)} → ${fmtClock(maxE)}`),
-    el('span', 'qtl-head-stat', `${fmtDur(busy)} planned`),
-    el('span', 'qtl-head-stat', free ? `${fmtDur(free)} free` : 'back-to-back'),
+    el('span', 'qtl-head-stat qtl-planned', `${fmtDur(busy)} planned`),
+    el('span', 'qtl-head-stat qtl-free', free ? `${fmtDur(free)} free` : 'back-to-back'),
   );
   const nextLine = el('span', 'qtl-head-next');
-  head.append(el('span', 'qtl-spacer'), nextLine);
+  if (opts.isMobile && S.mobileNextInline) {
+    // phone: keep "X in 20m" right after the free time so it isn't squeezed to one letter
+    nextLine.classList.add('qtl-next-inline');
+    head.append(nextLine, el('span', 'qtl-spacer'));
+    root.classList.add('qtl-mobile-head');
+  } else head.append(el('span', 'qtl-spacer'), nextLine);
   const badge = dayBadge(opts.date);
   if (badge) head.append(badge);
   if (opts.onToggleCollapse) {
@@ -489,8 +544,10 @@ function renderTimeline(tl, settings, opts = {}) {
     } else if (nowEl) nowEl.style.display = 'none';
     const cur = tasks.find(t => t.start <= n && n < t.end && !t.done);
     const next = tasks.filter(t => t.start > n && !t.done).sort((a, b) => a.start - b.start)[0];
-    if (cur) nextLine.textContent = `${cur.title}: ${fmtDur(cur.end - n)} left`;
+    const sep = nextLine.classList.contains('qtl-next-inline') ? ' ' : ': ';
+    if (cur) nextLine.textContent = `${cur.title}${sep}${fmtDur(cur.end - n)} left`;
     else if (next) nextLine.textContent = `${next.title} in ${fmtDur(next.start - n)}`;
+    nextLine.title = nextLine.textContent;
   };
   updateNow();
   if (opts.today) {
@@ -732,29 +789,96 @@ function openPopup(t, anchor, tl, S, opts, init) {
   const fromTime = v => { const m = /^(\d{1,2}):(\d{2})/.exec(v || ''); return m ? +m[1] * 60 + +m[2] : null; };
 
   const title = el('input', 'qtl-pop-title'); title.type = 'text'; title.value = t.rest; title.placeholder = creating ? 'New task (tags like #Ph work)' : 'Task (tags like #Ph work)';
-  const row1 = el('div', 'qtl-pop-row');
-  const sIn = el('input'); sIn.type = 'time'; sIn.step = 60 * (S.snapMinutes || 15); sIn.value = toTime(t.start);
-  const eIn = el('input'); eIn.type = 'time'; eIn.step = 60 * (S.snapMinutes || 15); eIn.value = t.open ? '' : toTime(t.end);
-  const dur = el('span', 'qtl-pop-dur');
-  const refreshDur = () => {
-    const a = fromTime(sIn.value), b = fromTime(eIn.value);
-    if (a == null) { dur.textContent = ''; return; }
-    if (b == null) { dur.textContent = 'open-ended'; return; }
-    dur.textContent = fmtDur((b - a + 1440) % 1440 || 1440);
+  // ---- times: start is always set; then EITHER end time OR duration drives the task (blue = you set it, grey = worked out)
+  const row1 = el('div', 'qtl-pop-row qtl-pop-times');
+  const step = 60 * (S.snapMinutes || 15);
+  const sIn = el('input', 'qtl-ctl'); sIn.type = 'time'; sIn.step = step; sIn.value = toTime(t.start);
+  sIn.title = 'Start';
+  const eIn = el('input', 'qtl-ctl'); eIn.type = 'time'; eIn.step = step; eIn.value = t.open ? '' : toTime(t.end);
+  eIn.title = 'End time';
+  const dIn2 = el('select', 'qtl-ctl qtl-dur-in');
+  dIn2.title = 'Duration';
+  const durOpts = [];
+  for (let m = 5; m < 60; m += 5) durOpts.push(m);
+  for (let m = 60; m <= 12 * 60; m += 15) durOpts.push(m);
+  const fillDur = cur => {
+    const list = durOpts.includes(cur) ? durOpts : [...durOpts, cur].sort((x, y) => x - y);
+    dIn2.textContent = '';
+    for (const m of list) { const o = document.createElement('option'); o.value = String(m); o.textContent = fmtDur(m); dIn2.append(o); }
+    dIn2.value = String(cur);
   };
-  sIn.addEventListener('input', refreshDur); eIn.addEventListener('input', refreshDur); refreshDur();
+  const eCalc = el('button', 'qtl-calc'); eCalc.type = 'button'; eCalc.title = 'Set by duration. Tap to set the end time instead';
+  const dCalc = el('button', 'qtl-calc'); dCalc.type = 'button'; dCalc.title = 'Worked out from the end time. Tap to set a duration instead';
+  let mode = (opts.popupMode && opts.popupMode()) || 'end';
+  let lastDur = t.open ? 60 : ((t.end - t.start + 1440) % 1440 || 60);
+  const startM = () => fromTime(sIn.value);
+  const durText = m => m == null ? 'open' : fmtDur(m);
+  const sync = () => {
+    const a = startM();
+    if (mode === 'dur') {
+      const dd = parseInt(dIn2.value, 10);
+      if (dd > 0) lastDur = dd;
+      if (a != null) eIn.value = toTime(a + lastDur);
+    } else {
+      const b = fromTime(eIn.value);
+      if (a != null && b != null) lastDur = ((b - a + 1440) % 1440) || 1440;
+    }
+    const b = fromTime(eIn.value);
+    eCalc.textContent = b == null ? '–' : toTime(b);
+    dCalc.textContent = b == null ? 'open' : durText(lastDur);
+    if (String(lastDur) !== dIn2.value) fillDur(lastDur);
+    eIn.style.display = mode === 'end' ? '' : 'none';
+    eCalc.style.display = mode === 'end' ? 'none' : '';
+    dIn2.style.display = mode === 'dur' ? '' : 'none';
+    dCalc.style.display = mode === 'dur' ? 'none' : '';
+  };
+  const setMode = m => { mode = m; if (opts.setPopupMode) opts.setPopupMode(m); sync(); (m === 'dur' ? dIn2 : eIn).focus(); };
+  eCalc.addEventListener('click', ev => { ev.preventDefault(); setMode('end'); });
+  dCalc.addEventListener('click', ev => { ev.preventDefault(); setMode('dur'); });
+  sIn.addEventListener('input', sync); eIn.addEventListener('input', sync); dIn2.addEventListener('change', sync); dIn2.addEventListener('input', sync);
   let na = !!t.event;
   const naB = el('button', 'qtl-btn qtl-na', 'N/A'); naB.type = 'button';
   naB.title = 'No checkbox: a plain time block (lunch, travel, lessons…)';
   const syncNa = () => { naB.classList.toggle('is-on', na); if (typeof doneB !== 'undefined' && doneB) doneB.style.display = na ? 'none' : ''; };
   naB.addEventListener('click', ev => { ev.preventDefault(); na = !na; syncNa(); });
-  row1.append(sIn, el('span', 'qtl-pop-arrow', '→'), eIn, naB, dur);
+  row1.append(sIn, el('span', 'qtl-pop-arrow', '→'), eIn, eCalc, dIn2, dCalc, naB);
+  sync();
 
+  // ---- Now + Day (the day picker only opens when you tap Day)
   let dIn = null;
-  const row2 = el('div', 'qtl-pop-row');
+  const row2 = el('div', 'qtl-pop-row qtl-pop-dayrow');
+  const nowB = el('button', 'qtl-btn qtl-now-btn', 'Now'); nowB.type = 'button';
+  nowB.title = 'Start now (today); the end follows your end time or duration';
+  nowB.addEventListener('click', ev => {
+    ev.preventDefault();
+    const d = new Date();
+    const n = Math.floor((d.getHours() * 60 + d.getMinutes()) / 5) * 5;
+    sIn.value = toTime(n);
+    if (mode === 'end') { const b = fromTime(eIn.value); if (b == null || b <= n) eIn.value = toTime(n + lastDur); }
+    if (dIn) dIn.value = isoDate(new Date());
+    sync(); syncDay();
+  });
+  row2.append(nowB);
+  const dayB = el('button', 'qtl-btn qtl-day-btn'); dayB.type = 'button';
+  const syncDay = () => {
+    if (!dIn) return;
+    const [Y, M, D] = (dIn.value || isoDate(opts.date)).split('-').map(Number);
+    const dd = new Date(Y, M - 1, D);
+    const rel = relDay(dd);
+    dayB.textContent = (rel && Math.abs((dd - new Date().setHours(0, 0, 0, 0)) / 864e5) < 2 ? rel.text : dd.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' })) + ' ▾';
+  };
   if (opts.date) {
-    dIn = el('input'); dIn.type = 'date'; dIn.value = isoDate(opts.date);
-    row2.append(el('span', 'qtl-pop-label', 'Day'), dIn);
+    dIn = el('input', 'qtl-day-in'); dIn.type = 'date'; dIn.value = isoDate(opts.date);
+    dIn.style.display = 'none';
+    dIn.addEventListener('input', syncDay);
+    dayB.addEventListener('click', ev => {
+      ev.preventDefault();
+      const open = dIn.style.display === 'none';
+      dIn.style.display = open ? '' : 'none';
+      if (open) { dIn.focus(); try { dIn.showPicker && dIn.showPicker(); } catch (e) {} }
+    });
+    syncDay();
+    row2.append(dayB, dIn);
   }
 
   let color = t.color;
@@ -814,8 +938,7 @@ function openPopup(t, anchor, tl, S, opts, init) {
   const saveB = el('button', 'qtl-btn mod-cta', creating ? 'Add' : 'Save'); saveB.type = 'button';
   actions.append(saveB);
 
-  pop.append(title, row1);
-  if (dIn) pop.append(row2);
+  pop.append(title, row1, row2);
   pop.append(sw, actions);
 
   const save = () => {
@@ -1126,6 +1249,8 @@ function makeApi(plugin, acc, tl, path) {
       m.addItem(i => i.setTitle('Send to tomorrow').setIcon('calendar-plus').onClick(() => this.moveToDate(t, {}, isoDate(next))));
       m.addItem(i => i.setTitle('Edit…').setIcon('pencil').onClick(openEdit));
       if (!t.event) m.addItem(i => i.setTitle(t.done ? 'Mark not done' : 'Mark done').setIcon('check').onClick(() => this.update(t, { done: !t.done })));
+      if (!t.event) m.addItem(i => i.setTitle('Make plain to-do (remove time)').setIcon('clock').onClick(() =>
+        run(lines => { const k = locate(lines, t); const nl = k < 0 ? null : toggleTimedLines(lines, k, S, [0, 60]); return nl ? diffOp(lines, nl) : null; })));
       m.addSeparator();
       m.addItem(i => { i.setTitle('Delete').setIcon('trash').onClick(() => this.remove(t)); if (i.setWarning) i.setWarning(true); });
       m.showAtMouseEvent(ev);
@@ -1168,6 +1293,8 @@ class QuotidianTimelinePlugin extends PluginBase {
     };
     const collapsed = () => plugin.settings[isMobile ? 'collapsedMobile' : 'collapsedDesktop'];
     const toggleFull = () => { plugin.settings.fullDay = !plugin.settings.fullDay; plugin.saveSettings(); };
+    const popupMode = () => plugin.settings.popupMode;
+    const setPopupMode = m => { if (plugin.settings.popupMode !== m) { plugin.settings.popupMode = m; plugin.saveData(plugin.settings); } };
 
     class TimelineWidget extends WidgetType {
       constructor(tl, path) {
@@ -1198,7 +1325,7 @@ class QuotidianTimelinePlugin extends PluginBase {
         try {
           wrap.append((this.tl.empty ? renderEmpty : renderTimeline)(this.tl, plugin.settings, {
             today: sameDay(date, new Date()), date, isMobile,
-            collapsed: collapsed(), onToggleCollapse: toggle, onToggleFull: toggleFull,
+            collapsed: collapsed(), onToggleCollapse: toggle, onToggleFull: toggleFull, popupMode, setPopupMode,
             onNav: (step, create) => plugin.navDay(this.path, step, create),
             api: makeApi(plugin, acc, this.tl, this.path),
           }));
@@ -1304,6 +1431,10 @@ class QuotidianTimelinePlugin extends PluginBase {
           const f = this.app.vault.getAbstractFileByPath(ctx.sourcePath);
           const menu = new obsidian.Menu();
           menu.addItem(it => it.setTitle('Send to tomorrow').setIcon('calendar-plus').onClick(() => f && this.sendFromFile(f, i)));
+          const src = cur.text.split('\n')[i] || '';
+          if (/^\s*[-*+]\s+\[.\]/.test(src) && !PLACEHOLDER_RE.test(src))
+            menu.addItem(it => it.setTitle(this.isTimedLine(src) ? 'Make plain to-do (remove time)' : 'Make timed to-do').setIcon('clock')
+              .onClick(() => f && this.toggleTimeInFile(f, i)));
           menu.showAtMouseEvent(ev);
         });
       }
@@ -1331,7 +1462,7 @@ class QuotidianTimelinePlugin extends PluginBase {
           const date = noteDate(ctx.sourcePath, blk.tomorrow);
           entry.r = (blk.empty ? renderEmpty : renderTimeline)(blk, plugin.settings, {
             today: sameDay(date, new Date()), date, isMobile,
-            collapsed: collapsed(), onToggleCollapse: toggle, onToggleFull: toggleFull,
+            collapsed: collapsed(), onToggleCollapse: toggle, onToggleFull: toggleFull, popupMode, setPopupMode,
             onNav: (step, create) => plugin.navDay(ctx.sourcePath, step, create),
             api: file ? makeApi(plugin, acc, blk, ctx.sourcePath) : null,
           });
@@ -1375,7 +1506,20 @@ class QuotidianTimelinePlugin extends PluginBase {
       const i = editor.getCursor().line;
       if (!TASK_LINE_RE.test(editor.getLine(i))) return;
       menu.addItem(it => it.setTitle('Send to tomorrow').setIcon('calendar-plus').onClick(() => this.sendFromEditor(editor, file, i)));
+      const line = editor.getLine(i);
+      if (/^\s*[-*+]\s+\[.\]/.test(line) && !PLACEHOLDER_RE.test(line))
+        menu.addItem(it => it.setTitle(this.isTimedLine(line) ? 'Make plain to-do (remove time)' : 'Make timed to-do').setIcon('clock')
+          .onClick(() => this.toggleTimeInEditor(editor, file, i)));
     }));
+    this.addCommand({
+      id: 'toggle-task-time', name: 'Toggle task between timed and plain to-do', icon: 'clock',
+      editorCheckCallback: (checking, editor, view) => {
+        const file = view && view.file, line = editor.getLine(editor.getCursor().line);
+        const ok = !!file && isTarget(file.path, this.settings.folder) && /^\s*[-*+]\s+\[.\]/.test(line) && !PLACEHOLDER_RE.test(line);
+        if (ok && !checking) this.toggleTimeInEditor(editor, file, editor.getCursor().line);
+        return ok;
+      },
+    });
     // Command (for a hotkey or the iPad toolbar): sends the task the cursor is on
     this.addCommand({
       id: 'send-task-to-tomorrow', name: 'Send task to tomorrow', icon: 'calendar-plus',
@@ -1636,6 +1780,33 @@ class QuotidianTimelinePlugin extends PluginBase {
     return { a, b, original: lines.slice(a, b), target };
   }
 
+  /* Default slot for a to-do being given a time: after the last timed task (never before now on today's note). */
+  slotFor(path, lines, i) {
+    const h = headingIndexAbove(lines, i);
+    const tasks = h >= 0 ? parseTasks(lines.slice(h + 1, sectionEnd(lines, h)), h + 1, this.settings) : [];
+    const date = noteDate(path, h >= 0 && /tomorrow/i.test(lines[h]));
+    const a = defaultStart(tasks, { today: sameDay(date, new Date()) }, this.settings);
+    return [a, a + 60];
+  }
+  isTimedLine(line) { const m = TASK_RE.exec(line || ''); return !!(m && m[2] !== undefined && parseClock(m[3])); }
+  toggleTimeInEditor(editor, file, i) {
+    const lines = editor.getValue().split('\n');
+    const nl = toggleTimedLines(lines, i, this.settings, this.slotFor(file.path, lines, i));
+    const r = nl && diffOp(lines, nl);
+    if (r) cmApplyRange(editor.cm, r);
+  }
+  async toggleTimeInFile(file, i) {
+    let changed = false;
+    await this.app.vault.process(file, d => {
+      const lines = d.split('\n');
+      const nl = toggleTimedLines(lines, i, this.settings, this.slotFor(file.path, lines, i));
+      if (!nl) return d;
+      changed = true;
+      return nl.join('\n');
+    });
+    if (changed) this.refreshReaders(file);
+  }
+
   async sendFromEditor(editor, file, i) {
     try {
       const lines = editor.getValue().split('\n');
@@ -1751,6 +1922,9 @@ class QTLSettingTab extends SettingTabBase {
       .addToggle(t => t.setValue(p.settings.autoSort).onChange(async v => { p.settings.autoSort = v; await save(); }));
     num('Full-day view: start hour', 'Used by the ⇕ button in the timeline header.', 'fullDayStart', 0, 23);
     num('Full-day view: end hour', '', 'fullDayEnd', 1, 24);
+    new S(containerEl).setName('Phone header: next task by free time')
+      .setDesc('On a phone, show "Task in 20m" right after the free-time figure so it is not cut down to one letter.')
+      .addToggle(t => t.setValue(p.settings.mobileNextInline).onChange(async v => { p.settings.mobileNextInline = v; await save(); }));
     new S(containerEl).setName('Lock the stats note')
       .setDesc('The note with the stats block (any name) always opens in reading view, and flips back if switched to editing. Turn off to edit it.')
       .addToggle(t => t.setValue(p.settings.lockStatsNote).onChange(async v => { p.settings.lockStatsNote = v; await save(); }));
@@ -1807,4 +1981,4 @@ class QTLSettingTab extends SettingTabBase {
 }
 
 module.exports = QuotidianTimelinePlugin;
-module.exports.__test = { diffOp, sortSection, renderStats, priorityOf, taskBlockAt, insertUntimedIntoDay, dedent, headingAbove, emptyChecker, defaultStart, findBlocks, planFirstTask, renderEmpty, relDay, templateMatcher, isTarget, VERSION, parseTasks, findTimelines, renderTimeline, buildLine, planInsert, applyOp, insertIntoDay, locate, styleFor, DEFAULT_SETTINGS };
+module.exports.__test = { toggleTimedLines, insertUntimedInSection, insertTimedInSection, diffOp, sortSection, renderStats, priorityOf, taskBlockAt, insertUntimedIntoDay, dedent, headingAbove, emptyChecker, defaultStart, findBlocks, planFirstTask, renderEmpty, relDay, templateMatcher, isTarget, VERSION, parseTasks, findTimelines, renderTimeline, buildLine, planInsert, applyOp, insertIntoDay, locate, styleFor, DEFAULT_SETTINGS };
